@@ -252,3 +252,74 @@ def test_wikipedia_search(language, content_type, extract_format, query):
         assert len(result.split()) < 1000, "Summary mode should return a shorter text"
     if content_type == "text":
         assert len(result.split()) > 1000, "Full text mode should return a longer text"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "ftp://example.com/file",
+        "http://127.0.0.1:6379/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/admin",
+        "http://192.168.1.1/",
+        "http://0.0.0.0/",
+    ],
+)
+def test_visit_webpage_blocks_unsafe_urls(url, monkeypatch):
+    import socket
+    from unittest.mock import MagicMock
+
+    import requests
+
+    from smolagents.default_tools import VisitWebpageTool
+
+    mock_get = MagicMock()
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    def fake_getaddrinfo(host, port):
+        ip_map = {
+            "127.0.0.1": "127.0.0.1",
+            "169.254.169.254": "169.254.169.254",
+            "10.0.0.1": "10.0.0.1",
+            "192.168.1.1": "192.168.1.1",
+            "0.0.0.0": "0.0.0.0",
+        }
+        ip = ip_map.get(host, "93.184.216.34")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    tool = VisitWebpageTool()
+    result = tool.forward(url)
+
+    assert "Error fetching the webpage:" in result
+    mock_get.assert_not_called()
+
+
+def test_visit_webpage_blocks_redirect_to_internal_ip(monkeypatch):
+    import socket
+    from unittest.mock import MagicMock
+
+    import requests
+
+    from smolagents.default_tools import VisitWebpageTool
+
+    def fake_getaddrinfo(host, port):
+        if host == "public.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+    mock_response = MagicMock()
+    mock_response.is_redirect = True
+    mock_response.headers = {"Location": "http://169.254.169.254/latest/meta-data/"}
+
+    mock_get = MagicMock(return_value=mock_response)
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    tool = VisitWebpageTool()
+    result = tool.forward("https://public.example/start")
+
+    assert "Access to non-public IP address '169.254.169.254' is blocked." in result
+    assert mock_get.call_count == 1

@@ -512,9 +512,41 @@ class VisitWebpageTool(Tool):
             content[:max_length] + f"\n..._This content has been truncated to stay below {max_length} characters_...\n"
         )
 
+    @staticmethod
+    def _validate_url(url: str) -> None:
+        import ipaddress
+        import socket
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported URL scheme: '{parsed.scheme}'. Only http and https are allowed.")
+        if not parsed.hostname:
+            raise ValueError("Invalid URL: missing hostname.")
+
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            addr_info = socket.getaddrinfo(parsed.hostname, port)
+        except socket.gaierror as e:
+            raise ValueError(f"Could not resolve host '{parsed.hostname}': {e}") from e
+
+        for entry in addr_info:
+            ip_str = entry[4][0]
+            ip = ipaddress.ip_address(ip_str)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
+                raise ValueError(f"Access to non-public IP address '{ip_str}' is blocked.")
+
     def forward(self, url: str) -> str:
         try:
             import re
+            from urllib.parse import urljoin
 
             import requests
             from markdownify import markdownify
@@ -524,8 +556,23 @@ class VisitWebpageTool(Tool):
                 "You must install packages `markdownify` and `requests` to run this tool: for instance run `pip install markdownify requests`."
             ) from e
         try:
-            # Send a GET request to the URL with a 20-second timeout
-            response = requests.get(url, timeout=20)
+            max_redirects = 5
+            current_url = url
+            response = None
+
+            for _ in range(max_redirects + 1):
+                self._validate_url(current_url)
+                response = requests.get(current_url, timeout=20, allow_redirects=False)
+                if response.is_redirect:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise ValueError("Redirect response missing Location header.")
+                    current_url = urljoin(current_url, location)
+                    continue
+                break
+            else:
+                return "Error fetching the webpage: Too many redirects."
+
             response.raise_for_status()  # Raise an exception for bad status codes
 
             # Convert the HTML content to Markdown
@@ -536,6 +583,8 @@ class VisitWebpageTool(Tool):
 
             return self._truncate_content(markdown_content, self.max_output_length)
 
+        except ValueError as e:
+            return f"Error fetching the webpage: {str(e)}"
         except requests.exceptions.Timeout:
             return "The request timed out. Please try again later or check the URL."
         except RequestException as e:
